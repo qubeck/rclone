@@ -293,11 +293,33 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse remote %q to wrap: %w", remote, err)
 	}
-	// Look for a file first
 	remotePath := fspath.JoinRootPath(basePath, rpath)
-	baseFs, err := cache.Get(ctx, baseName+remotePath)
-	if err != fs.ErrorIsFile && err != nil {
-		return nil, fmt.Errorf("failed to make remote %q to wrap: %w", baseName+remotePath, err)
+	var (
+		baseFs   fs.Fs
+		parentFs fs.Fs
+	)
+	if rpath != "" && !strings.HasSuffix(rpath, "/") {
+		// Open the parent directory before probing whether rpath is a file so
+		// multi-upstream backends like union keep all upstreams in fs/cache.
+		parentDir := path.Dir(rpath)
+		if parentDir == "." || parentDir == "/" {
+			parentDir = ""
+		}
+		parentRemotePath := fspath.JoinRootPath(basePath, parentDir)
+		if pFs, parentErr := cache.Get(ctx, baseName+parentRemotePath); parentErr == nil {
+			parentFs = pFs
+			if _, objErr := parentFs.NewObject(ctx, path.Base(rpath)); objErr == nil {
+				baseFs = parentFs
+				err = fs.ErrorIsFile
+			}
+		}
+	}
+	if baseFs == nil {
+		// Look for a file if the parent-directory probe found no file.
+		baseFs, err = cache.Get(ctx, baseName+remotePath)
+		if err != fs.ErrorIsFile && err != nil {
+			return nil, fmt.Errorf("failed to make remote %q to wrap: %w", baseName+remotePath, err)
+		}
 	}
 	if !operations.CanServerSideMove(baseFs) {
 		return nil, errors.New("can't use chunker on a backend which doesn't support server-side move or copy")
@@ -321,14 +343,23 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 	// detects a composite file because it finds the first chunk!
 	// (yet can't satisfy fstest.CheckListing, will ignore)
 	if err == nil && !f.useMeta {
-		firstChunkPath := f.makeChunkName(remotePath, 0, "", "")
-		newBase, testErr := cache.Get(ctx, baseName+firstChunkPath)
-		if testErr == fs.ErrorIsFile {
-			f.base = newBase
-			err = testErr
+		if parentFs != nil {
+			firstChunkLeaf := f.makeChunkName(path.Base(rpath), 0, "", "")
+			if _, objErr := parentFs.NewObject(ctx, firstChunkLeaf); objErr == nil {
+				f.base = parentFs
+				baseFs = parentFs
+				err = fs.ErrorIsFile
+			}
+		} else {
+			firstChunkPath := f.makeChunkName(remotePath, 0, "", "")
+			newBase, testErr := cache.Get(ctx, baseName+firstChunkPath)
+			if testErr == fs.ErrorIsFile {
+				f.base = newBase
+				baseFs = newBase
+				err = testErr
+			}
 		}
 	}
-	cache.PinUntilFinalized(f.base, f)
 
 	// Correct root if definitely pointing to a file
 	if err == fs.ErrorIsFile {
@@ -337,6 +368,7 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 			f.root = ""
 		}
 	}
+	cache.PinUntilFinalized(f.base, f)
 
 	// Note 1: the features here are ones we could support, and they are
 	// ANDed with the ones from wrappedFs.

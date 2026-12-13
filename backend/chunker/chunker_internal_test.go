@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	_ "github.com/rclone/rclone/backend/memory"
+	_ "github.com/rclone/rclone/backend/union"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fspath"
@@ -1099,3 +1100,59 @@ func (f *Fs) InternalTest(t *testing.T) {
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
+
+func TestNewFsUnionFileWithChunksAcrossUpstreams(t *testing.T) {
+	ctx := context.Background()
+	modTime := fstest.Time("2001-02-03T04:05:06Z")
+
+	putRaw := func(dst fs.Fs, remote, data string) {
+		info := object.NewStaticObjectInfo(remote, modTime, int64(len(data)), true, nil, nil)
+		_, err := dst.Put(ctx, bytes.NewReader([]byte(data)), info)
+		require.NoError(t, err)
+	}
+
+	meta, err := marshalSimpleJSON(ctx, 6, 2, "", "", "")
+	require.NoError(t, err)
+
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+
+	config.Data().SetValue("testunion", "type", "union")
+	config.Data().SetValue("testunion", "upstreams", dir1+" "+dir2)
+	defer config.Data().DeleteSection("testunion")
+
+	upstream1, err := fs.NewFs(ctx, dir1)
+	require.NoError(t, err)
+	upstream2, err := fs.NewFs(ctx, dir2)
+	require.NoError(t, err)
+
+	// Metadata and chunk 2 are on the first upstream,
+	// while chunk 1 is on the second upstream.
+	putRaw(upstream1, "asdf/file.bin", string(meta))
+	putRaw(upstream1, "asdf/file.bin.rclone_chunk.002", "def")
+	putRaw(upstream2, "asdf/file.bin.rclone_chunk.001", "abc")
+
+	chunkerFs, err := NewFs(ctx, "testchunkerunion", "asdf/file.bin", configmap.Simple{
+		"remote":       "testunion:",
+		"chunk_size":   "3",
+		"name_format":  "*.rclone_chunk.###",
+		"start_from":   "1",
+		"meta_format":  "simplejson",
+		"hash_type":    "md5",
+		"transactions": "rename",
+	})
+	require.Equal(t, fs.ErrorIsFile, err)
+	require.NotNil(t, chunkerFs)
+
+	obj, err := chunkerFs.NewObject(ctx, "file.bin")
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), obj.Size())
+
+	rc, err := obj.Open(ctx)
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	assert.Equal(t, "abcdef", string(got))
+}
