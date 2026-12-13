@@ -603,7 +603,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		f.srv.SetHeader("Referer", u.String())
 	}
 	// Nextcloud public shares reject requests without this header
-	if opt.Vendor == "nextcloud" && strings.Contains(u.Path, "public.php/dav/files") && !f.findHeader(opt.Headers, "X-Requested-With") {
+	if opt.Vendor == "nextcloud" && strings.Contains(u.Path, "/public.php/") && !f.findHeader(opt.Headers, "X-Requested-With") {
 		f.srv.SetHeader("X-Requested-With", "XMLHttpRequest")
 	}
 
@@ -736,12 +736,16 @@ func (f *Fs) setQuirks(ctx context.Context, vendor string) error {
 		f.useOCMtime = true
 		f.propsetMtime = true
 		f.hasOCSHA1 = true
-		f.canChunk = true
 		f.canRecalcHash = true
 
-		if f.opt.ChunkSize == 0 {
+		if strings.Contains(f.endpointURL, "/public.php/") {
+			f.canChunk = false
+			fs.Logf(nil, "Chunked uploads are disabled for Nextcloud public shares")
+		} else if f.opt.ChunkSize == 0 {
+			f.canChunk = false
 			fs.Logf(nil, "Chunked uploads are disabled because nextcloud_chunk_size is set to 0")
 		} else {
+			f.canChunk = true
 			chunksUploadURL, err := f.getChunksUploadURL()
 			if err != nil {
 				return err

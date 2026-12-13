@@ -590,6 +590,7 @@ func TestNextcloudPublicShareHeader(t *testing.T) {
 		want    string
 	}{
 		{"public share", "/public.php/dav/files/token", "", "XMLHttpRequest"},
+		{"public share webdav", "/public.php/webdav", "", "XMLHttpRequest"},
 		{"user override", "/public.php/dav/files/token", "X-Requested-With,custom", "custom"},
 		{"regular nextcloud", "/remote.php/dav/files/user", "", ""},
 	} {
